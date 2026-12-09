@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar: Empirical Pre-Token Valuation &amp; Farm Execution Desk</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip-link" href="#radar-main">Skip to ranked radar</a>
+<div id="app-root" class="app-shell">
+  <header class="masthead">
+    <div class="masthead-title">
+      <p class="kicker">TOKEN LAUNCH RADAR / SEALED DEFILLAMA SNAPSHOT</p>
+      <h1>Empirical Pre-Token Launch Valuation &amp; Farm Execution Board</h1>
+    </div>
+  </header>
+  <main id="radar-main" tabindex="-1" aria-busy="true">
+    <section class="state-card" aria-live="polite">
+      <h2>Loading sealed snapshot bundle</h2>
+      <p>Reading calibrated board rows, peer cross-validation residuals, and farm execution plans from local data.js.</p>
+    </section>
+  </main>
+  <footer class="colophon">
+    <span>Zero-network deterministic build. Implied launch value is a peer-calibrated model estimate, never a market promise or issuance prediction.</span>
+  </footer>
+</div>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
