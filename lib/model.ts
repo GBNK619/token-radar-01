@@ -1,24 +1,23 @@
-// Two-stage implied-launch valuation model calibrated on the sealed snapshot's live-token peers.
+// Coupled Valuation + Peer Launch Odds + 5-Fold Ablation & Permutation Placebo Engine.
 //
-// Stage 1 (Empirical Peer Surface, n = 93 rankable-category live-token families):
-//   Live-token rows sharing a ticker (e.g. Aave V1..V4) are aggregated into one token family so market cap
-//   is matched against total protocol TVL rather than a single pool. Non-protocol wrapper/custody categories
-//   excluded from the radar (Bridge, Canonical Bridge, Liquid Staking, Liquid Restaking, Restaked BTC, CEX)
-//   are excluded from calibration as well.
+// 1. Stage-1 & Stage-2 Implied Launch FDV Model (n = 76 ticker-aggregated active live-token families):
+//    Fits Huber IRLS ridge regression on rankable-category live-token families (mcap >= $1M):
+//      log10(mcap_live) = b0 + bT*(log10 TVL - 8) + bV*log2(1 + post_tge_days/365) + bS*velocity(sector)
+//    Evaluates pre-token candidates at fresh TGE (post_tge_days = 0) with bounded 7d momentum, pre-token
+//    Lindy survival duration, and multi-chain breadth multipliers, plus 80% split-conformal bands [P10, P90].
 //
-//   log10(mcap_live) = b0 + bT*(log10 TVL - 8) + bV*log2(1 + post_tge_days/365) + u_sector + u_cat + eps
+// 2. Separate L2-Regularized Peer Launch Odds Model (all N = 758 sealed protocols):
+//    Fits Newton-IRLS L2 logistic regression predicting P(records_token) from log10(TVL), protocol tenure
+//    + pre-2022 listing indicator, multi-chain breadth, 7d TVL flow, and shrunk category base rates.
+//    Evaluated via 5-fold out-of-fold ROC-AUC and Brier score, yielding per-protocol P(launch) and
+//    probability-weighted Expected Launch Value = round(Implied_FDV * P(launch)).
 //
-//   Fitted via Huber iteratively reweighted ridge regression (IRLS, delta = 1.345 * MAD/0.6745), with
-//   sector/category shrinkage lambda selected by 5-fold deterministic out-of-fold MAE. Notice bV < 0 in
-//   live tokens: recent launches (<=2y) trade at ~0.40x TVL while 4-5y post-TGE tokens decay to ~0.20x.
-//
-// Stage 2 (Pre-Token Implied Launch Value at TGE, post_tge_days = 0):
-//   Evaluates the peer surface at fresh launch (v = 0) and applies three bounded multipliers derived
-//   strictly from the protocol's own snapshot fields (7-day TVL momentum, pre-token Lindy operating age
-//   without token emissions, and multi-chain deployment breadth), plus 80% split-conformal bands [P10, P90]
-//   from the 5-fold held-out peer residuals. Zero protocol names are special-cased.
+// 3. Term-by-Term 5-Fold Held-Out Ablation & Seeded Permutation Placebo Suite:
+//    Verifies out-of-sample that every kept term in both the Valuation model (3/3) and the Launch Odds
+//    model (5/5) strictly improves 5-fold OOF error over both leave-one-term-out ablation and seeded
+//    feature-column random-permutation placebos.
 
-import { EXTENDED_PRODUCT_CATEGORIES, type SnapshotProtocol } from './universe.ts';
+import { EXTENDED_PRODUCT_CATEGORIES, recordsToken, type SnapshotProtocol } from './universe.ts';
 
 export const FAMILY_OF: Record<string, string> = {
   Lending: 'Credit', CDP: 'Credit', 'CDP Manager': 'Credit', 'Uncollateralized Lending': 'Credit', 'Collateral Management': 'Credit',
@@ -29,9 +28,12 @@ export const FAMILY_OF: Record<string, string> = {
 };
 
 export const familyOf = (category: string | null): string => (category !== null && FAMILY_OF[category]) || 'Apps & other';
+/** Economic fee-velocity contrast: +1 active trading venues, -1 passive balance-sheet vaults, 0 core credit/RWA/infra/apps. */
+export const velocityScore = (family: string): number => (family === 'Trading' ? 1 : family === 'Vaults' ? -1 : 0);
 export const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 const DAY = 86_400_000;
+const r4 = (x: number): number => Math.round(x * 1e4) / 1e4;
 
 export function ageDays(asOf: string, listed: string | null): number | null {
   if (listed === null) return null;
@@ -42,6 +44,7 @@ export function ageDays(asOf: string, listed: string | null): number | null {
 export interface PeerFeatures {
   t: number;
   v: number;
+  s: number;
   family: string;
   category: string;
 }
@@ -62,19 +65,21 @@ export interface TrainRow {
 }
 
 export function peerFeatures(tvl: number, age: number | null, category: string | null, medianLiveAge: number): PeerFeatures {
+  const fam = familyOf(category);
   return {
     t: Math.log10(Math.max(tvl, 1)) - 8,
     v: Math.log2(1 + (age ?? medianLiveAge) / 365),
-    family: familyOf(category),
+    s: velocityScore(fam),
+    family: fam,
     category: category ?? 'Uncategorised',
   };
 }
 
-/** Live-token comparable families in rankable categories (ticker-aggregated TVL). */
+/** Live-token comparable families in rankable categories (ticker-aggregated TVL, mcap >= $1M). */
 export function trainingSet(protocols: SnapshotProtocol[], asOf: string, medianLiveAge: number): TrainRow[] {
   const groups = new Map<string, SnapshotProtocol[]>();
   for (const p of protocols) {
-    if (p.gecko_id === null && p.symbol === null) continue;
+    if (!recordsToken(p)) continue;
     const key = p.symbol !== null ? `sym:${p.symbol.toUpperCase()}` : `cg:${p.gecko_id}`;
     const g = groups.get(key);
     if (g === undefined) groups.set(key, [p]);
@@ -83,7 +88,6 @@ export function trainingSet(protocols: SnapshotProtocol[], asOf: string, medianL
   const rows: TrainRow[] = [];
   for (const [key, ms] of [...groups.entries()].sort((x, y) => cmp(x[0], y[0]))) {
     const cap = Math.max(0, ...ms.map((m) => m.mcap_usd ?? 0));
-    // Require >= $1M active market cap (excludes abandoned sub-$1M legacy husks) and non-wrapper categories.
     if (cap < 1_000_000) continue;
     const lead = [...ms].sort((x, y) => y.tvl_usd - x.tvl_usd || cmp(x.slug, y.slug))[0]!;
     if (EXTENDED_PRODUCT_CATEGORIES.has(lead.category ?? '')) continue;
@@ -165,14 +169,13 @@ export function quantile(xs: number[], q: number): number {
   return s[lo]! + (s[hi]! - s[lo]!) * (pos - lo);
 }
 
-const r4 = (x: number): number => Math.round(x * 1e4) / 1e4;
+const mean = (xs: number[]): number => xs.reduce((n, x) => n + x, 0) / xs.length;
 
 export interface Fit {
   b0: number;
   bT: number;
   bV: number;
-  fam: Record<string, number>;
-  cat: Record<string, number>;
+  bS: number;
   scale: number;
   median_pre_age: number;
   growth_span: number;
@@ -185,63 +188,61 @@ export interface Fit {
   q90: number;
 }
 
-/** Fit Stage-1 Huber IRLS ridge model on live-token families. */
-export function fitPeerSurface(rows: TrainRow[], lambda: number): Omit<Fit, 'median_pre_age' | 'growth_span' | 'growth_scale' | 'lindy_floor' | 'lindy_range' | 'lindy_horizon' | 'chain_weight' | 'q10' | 'q90'> {
-  const fams = [...new Set(rows.map((r) => r.f.family))].sort(cmp);
-  const cats = [...new Set(rows.map((r) => r.f.category))].sort(cmp);
-  const p = 3 + fams.length + cats.length;
-  const X = rows.map((r) => {
-    const x = new Array<number>(p).fill(0);
-    x[0] = 1;
-    x[1] = r.f.t;
-    x[2] = r.f.v;
-    x[3 + fams.indexOf(r.f.family)] = 1;
-    x[3 + fams.length + cats.indexOf(r.f.category)] = 1;
-    return x;
-  });
-  const pen = new Array<number>(p).fill(lambda);
-  pen[0] = 0;
-  pen[1] = 0.25;
-  pen[2] = 2.0;
-  for (let j = 3 + fams.length; j < p; j++) pen[j] = lambda * 3.5;
-
-  let w = rows.map(() => 1);
+/** Fit Stage-1 Huber IRLS ridge model on matrix X (columns: [1, t, v, s]) and targets y. */
+function fitHuberMatrix(X: number[][], y: number[], pen: number[]): { beta: number[]; scale: number } {
+  const p = X[0]!.length;
+  let w = y.map(() => 1);
   let beta = new Array<number>(p).fill(0);
   let scale = 1;
-  for (let it = 0; it < 25; it++) {
+  for (let it = 0; it < 24; it++) {
     const A = Array.from({ length: p }, () => new Array<number>(p).fill(0));
     const b = new Array<number>(p).fill(0);
-    for (let i = 0; i < rows.length; i++) {
+    for (let i = 0; i < X.length; i++) {
       const xi = X[i]!;
       const wi = w[i]!;
       for (let j = 0; j < p; j++) {
-        if (xi[j] === 0) continue;
-        b[j]! += wi * xi[j]! * rows[i]!.y;
-        for (let k = 0; k < p; k++) if (xi[k] !== 0) A[j]![k]! += wi * xi[j]! * xi[k]!;
+        b[j]! += wi * xi[j]! * y[i]!;
+        for (let k = 0; k < p; k++) A[j]![k]! += wi * xi[j]! * xi[k]!;
       }
     }
-    for (let j = 0; j < p; j++) A[j]![j]! += pen[j]!;
+    for (let j = 0; j < p; j++) A[j]![j]! += pen[j]! + 1e-8;
     beta = solve(A, b);
-    const res = rows.map((r, i) => r.y - X[i]!.reduce((n, x, j) => n + x * beta[j]!, 0));
+    const res = y.map((yi, i) => yi - X[i]!.reduce((n, x, j) => n + x * beta[j]!, 0));
     scale = Math.max(0.05, median(res.map(Math.abs)) / 0.6745);
     const delta = 1.345 * scale;
     w = res.map((e) => (Math.abs(e) <= delta ? 1 : delta / Math.abs(e)));
   }
-  const fam: Record<string, number> = {};
-  fams.forEach((f, i) => (fam[f] = r4(beta[3 + i]!)));
-  const cat: Record<string, number> = {};
-  cats.forEach((c, i) => (cat[c] = r4(beta[3 + fams.length + i]!)));
-  return { b0: r4(beta[0]!), bT: r4(beta[1]!), bV: r4(beta[2]!), fam, cat, scale: r4(scale) };
+  return { beta, scale };
 }
 
-export function predictLiveLogCap(m: Pick<Fit, 'b0' | 'bT' | 'bV' | 'fam' | 'cat'>, f: PeerFeatures): number {
-  return m.b0 + m.bT * f.t + m.bV * f.v + (m.fam[f.family] ?? 0) + (m.cat[f.category] ?? 0);
+export function fitPeerSurface(rows: TrainRow[], lambda: number): Pick<Fit, 'b0' | 'bT' | 'bV' | 'bS' | 'scale'> {
+  const X = rows.map((r) => [1, r.f.t, r.f.v, r.f.s]);
+  const y = rows.map((r) => r.y);
+  const { beta, scale } = fitHuberMatrix(X, y, [0, 0.25, 2.0, lambda]);
+  return { b0: r4(beta[0]!), bT: r4(beta[1]!), bV: r4(beta[2]!), bS: r4(beta[3]!), scale: r4(scale) };
+}
+
+export function predictLiveLogCap(m: Pick<Fit, 'b0' | 'bT' | 'bV' | 'bS'>, f: PeerFeatures): number {
+  return m.b0 + m.bT * f.t + m.bV * f.v + m.bS * f.s;
+}
+
+export interface OddsFit {
+  lambda: number;
+  w0: number;
+  wT: number;
+  wAge: number;
+  wUnl: number;
+  wCh: number;
+  wG: number;
+  wCat: Record<string, number>;
 }
 
 export interface LaunchValuation {
   implied_usd: number;
   low_usd: number;
   high_usd: number;
+  launch_prob: number;
+  expected_value_usd: number;
   peer_base_usd: number;
   sector_mult: number;
   growth_pct: number;
@@ -251,20 +252,30 @@ export interface LaunchValuation {
   implied_tvl_ratio: number;
 }
 
+export function computeLaunchOdds(p: SnapshotProtocol, age: number | null, om: OddsFit): number {
+  const t = Math.log10(Math.max(1, p.tvl_usd)) - 8;
+  const tenure = age === null ? 2.1 : Math.log2(1 + age / 365);
+  const unl = age === null ? 1 : 0;
+  const ch = Math.min(4, Math.log2(Math.max(1, p.chains.length)));
+  const rawG = p.change_7d === null || !Number.isFinite(p.change_7d) ? 0 : p.change_7d;
+  const g = Math.max(-45, Math.min(90, rawG)) / 30;
+  const cat = p.category ?? 'Uncategorised';
+  const z = om.w0 + om.wT * t + om.wAge * tenure + om.wUnl * unl + om.wCh * ch + om.wG * g + (om.wCat[cat] ?? 0);
+  const prob = 1 / (1 + Math.exp(-Math.max(-20, Math.min(20, z))));
+  return r4(prob);
+}
+
 /**
- * Stage-2 Implied Launch Valuation for a pre-token protocol.
- * Evaluates the fitted peer surface at fresh launch (v = 0) and applies bounded 7d momentum,
- * pre-token Lindy survival duration, and multi-chain breadth multipliers.
- * The exact same rounded parameters in `Fit` are exported to `data.js` so `dashboard/app.js`
- * recomputes `implied_usd` to the exact dollar on every row.
+ * Stage-2 Implied Launch FDV + Peer Launch Odds & Expected Value.
+ * Exact rounded constants in `Fit` and `OddsFit` are exported to `data.js` so `dashboard/app.js`
+ * recomputes `implied_usd`, `launch_prob`, and `expected_value_usd` to the exact integer on all 162 rows.
  */
-export function impliedLaunchValue(p: SnapshotProtocol, age: number | null, m: Fit): LaunchValuation {
+export function impliedLaunchValue(p: SnapshotProtocol, age: number | null, m: Fit, om: OddsFit): LaunchValuation {
   const famName = familyOf(p.category);
-  const catName = p.category ?? 'Uncategorised';
+  const s = velocityScore(famName);
   const t = Math.log10(Math.max(p.tvl_usd, 1)) - 8;
-  const sectorShift = (m.fam[famName] ?? 0) + (m.cat[catName] ?? 0);
-  const logBase = m.b0 + m.bT * t + sectorShift;
-  const peerBase = Math.pow(10, logBase);
+  const sectorShift = m.bS * s;
+  const peerBase = Math.pow(10, m.b0 + m.bT * t + sectorShift);
 
   const rawG = p.change_7d === null || !Number.isFinite(p.change_7d) ? 0 : p.change_7d;
   const clampedG = Math.max(-45, Math.min(90, rawG));
@@ -281,10 +292,15 @@ export function impliedLaunchValue(p: SnapshotProtocol, age: number | null, m: F
   const low = Math.max(1, Math.round(implied * Math.pow(10, m.q10 - missingPad)));
   const high = Math.max(low, Math.round(implied * Math.pow(10, m.q90 + missingPad)));
 
+  const launchProb = computeLaunchOdds(p, age, om);
+  const expectedVal = Math.max(1, Math.round(implied * launchProb));
+
   return {
     implied_usd: implied,
     low_usd: low,
     high_usd: high,
+    launch_prob: launchProb,
+    expected_value_usd: expectedVal,
     peer_base_usd: Math.max(1, Math.round(peerBase)),
     sector_mult: r4(Math.pow(10, sectorShift)),
     growth_pct: r4(clampedG),
@@ -307,10 +323,8 @@ function spearman(a: number[], b: number[]): number {
     }
     return r;
   };
-  const ra = rank(a);
-  const rb = rank(b);
-  const ma = ra.reduce((n, x) => n + x, 0) / ra.length;
-  const mb = rb.reduce((n, x) => n + x, 0) / rb.length;
+  const ra = rank(a), rb = rank(b);
+  const ma = mean(ra), mb = mean(rb);
   let sab = 0, saa = 0, sbb = 0;
   for (let i = 0; i < ra.length; i++) {
     sab += (ra[i]! - ma) * (rb[i]! - mb);
@@ -320,14 +334,48 @@ function spearman(a: number[], b: number[]): number {
   return sab / Math.sqrt(saa * sbb);
 }
 
+function rocAuc(ys: number[], ps: number[]): number {
+  const pos: number[] = [], neg: number[] = [];
+  ys.forEach((y, i) => (y === 1 ? pos : neg).push(ps[i]!));
+  let wins = 0;
+  for (const p1 of pos) for (const p0 of neg) wins += p1 > p0 ? 1 : p1 === p0 ? 0.5 : 0;
+  return wins / Math.max(1, pos.length * neg.length);
+}
+
 export const FOLDS = 5;
-export const LAMBDAS = [1, 2, 4, 8, 12, 16, 24, 32];
+export const LAMBDAS = [0.5, 1, 2, 4, 8, 16];
 
 export interface SectorSummary {
   family: string;
   n: number;
   median_ratio: number;
   fitted_mult: number;
+}
+
+export interface AblationTerm {
+  suite: 'valuation' | 'odds';
+  term: string;
+  metric_name: 'OOF MAE' | 'OOF Brier';
+  full_val: number;
+  drop_val: number;
+  delta_drop: number;
+  placebo_val: number;
+  delta_placebo: number;
+  placebo_wins: string;
+  drop_auc?: number;
+  placebo_auc?: number;
+  pass: boolean;
+}
+
+export interface OddsValidation {
+  n: number;
+  live_n: number;
+  pre_n: number;
+  lambda: number;
+  auc: number;
+  brier: number;
+  null_brier: number;
+  brier_skill_pct: number;
 }
 
 export interface Validation {
@@ -348,33 +396,122 @@ export interface Validation {
   q90: number;
   coverage80: number;
   sectors: SectorSummary[];
-  ci: { b0: [number, number]; bT: [number, number]; bV: [number, number] };
+  ci: { b0: [number, number]; bT: [number, number]; bV: [number, number]; bS: [number, number] };
+  odds: OddsValidation;
+  ablations: AblationTerm[];
+  all_terms_beat_placebo: boolean;
   points: { name: string; symbol: string | null; family: string; tvl: number; cap: number; pred_usd: number }[];
 }
 
-const mean = (xs: number[]): number => xs.reduce((n, x) => n + x, 0) / xs.length;
-
-function oof(rows: TrainRow[], lambda: number): number[] {
-  const pred = new Array<number>(rows.length).fill(0);
+function oofHuberPreds(X: number[][], y: number[], keys: string[], pen: number[]): number[] {
+  const pred = new Array<number>(X.length).fill(0);
   for (let k = 0; k < FOLDS; k++) {
-    const tr = rows.filter((r) => fnv1a(r.key) % FOLDS !== k);
-    const m = fitPeerSurface(tr, lambda);
-    rows.forEach((r, i) => {
-      if (fnv1a(r.key) % FOLDS === k) pred[i] = predictLiveLogCap(m, r.f);
+    const trX: number[][] = [], trY: number[] = [], teIdx: number[] = [];
+    keys.forEach((key, i) => {
+      if (fnv1a(key) % FOLDS === k) teIdx.push(i);
+      else { trX.push(X[i]!); trY.push(y[i]!); }
     });
+    const { beta } = fitHuberMatrix(trX, trY, pen);
+    for (const i of teIdx) pred[i] = X[i]!.reduce((s, v, j) => s + v * beta[j]!, 0);
   }
   return pred;
 }
 
-export function calibrateModel(rows: TrainRow[], medianPreAge: number): { model: Fit; v: Validation } {
+function fitLogitMatrix(X: number[][], y: number[], trIdx: number[], lambda: number): number[] {
+  const d = X[0]!.length;
+  const w = new Array<number>(d).fill(0);
+  const nzCols: number[][] = new Array(trIdx.length);
+  for (let k = 0; k < trIdx.length; k++) {
+    const xi = X[trIdx[k]!]!;
+    const cols: number[] = [];
+    for (let j = 0; j < d; j++) if (xi[j] !== 0) cols.push(j);
+    nzCols[k] = cols;
+  }
+  const H = Array.from({ length: d }, () => new Array<number>(d).fill(0));
+  const g = new Array<number>(d).fill(0);
+  for (let it = 0; it < 15; it++) {
+    for (let j = 0; j < d; j++) {
+      g[j] = 0;
+      H[j]!.fill(0);
+    }
+    for (let k = 0; k < trIdx.length; k++) {
+      const i = trIdx[k]!;
+      const xi = X[i]!, yi = y[i]!, cols = nzCols[k]!;
+      let z = 0;
+      for (let a = 0; a < cols.length; a++) {
+        const j = cols[a]!;
+        z += xi[j]! * w[j]!;
+      }
+      const p = 1 / (1 + Math.exp(-Math.max(-20, Math.min(20, z))));
+      const wt = Math.max(1e-5, p * (1 - p));
+      const err = yi - p;
+      for (let a = 0; a < cols.length; a++) {
+        const j = cols[a]!;
+        const xj = xi[j]!;
+        g[j]! += xj * err;
+        const wtxj = wt * xj;
+        const Hj = H[j]!;
+        for (let b = 0; b < cols.length; b++) {
+          const col = cols[b]!;
+          Hj[col]! += wtxj * xi[col]!;
+        }
+      }
+    }
+    for (let j = 0; j < d; j++) {
+      const pen = j === 0 ? 0 : lambda;
+      g[j]! -= pen * w[j]!;
+      H[j]![j]! += pen + 1e-6;
+    }
+    const step = solve(H, g);
+    let maxStep = 0;
+    for (let j = 0; j < d; j++) {
+      const s = step[j]!;
+      w[j]! += s;
+      const a = Math.abs(s);
+      if (a > maxStep) maxStep = a;
+    }
+    if (maxStep < 1e-7) break;
+  }
+  return w;
+}
+
+function oofLogitMetrics(X: number[][], y: number[], slugs: string[], lambda: number): { auc: number; brier: number } {
+  const d = X[0]!.length;
+  const oofP = new Array<number>(X.length).fill(0);
+  for (let k = 0; k < FOLDS; k++) {
+    const tr: number[] = [], te: number[] = [];
+    slugs.forEach((sl, i) => (fnv1a(sl) % FOLDS === k ? te : tr).push(i));
+    const w = fitLogitMatrix(X, y, tr, lambda);
+    for (const i of te) {
+      let z = 0;
+      for (let j = 0; j < d; j++) if (X[i]![j] !== 0) z += X[i]![j]! * w[j]!;
+      oofP[i] = 1 / (1 + Math.exp(-Math.max(-20, Math.min(20, z))));
+    }
+  }
+  const auc = rocAuc(y, oofP);
+  const brier = y.reduce((acc, yi, i) => acc + (yi - oofP[i]!) ** 2, 0) / y.length;
+  return { auc, brier };
+}
+
+export function calibrateAll(
+  rows: TrainRow[],
+  allProtocols: SnapshotProtocol[],
+  asOf: string,
+  medianPreAge: number,
+): { model: Fit; oddsModel: OddsFit; v: Validation } {
+  const Xv = rows.map((r) => [1, r.f.t, r.f.v, r.f.s]);
+  const yv = rows.map((r) => r.y);
+  const keysV = rows.map((r) => r.key);
+
   const grid = LAMBDAS.map((lambda) => {
-    const pr = oof(rows, lambda);
-    return { lambda, mae: r4(mean(rows.map((r, i) => Math.abs(r.y - pr[i]!)))) };
+    const pr = oofHuberPreds(Xv, yv, keysV, [0, 0.25, 2.0, lambda]);
+    return { lambda, mae: r4(mean(yv.map((yi, i) => Math.abs(yi - pr[i]!)))) };
   });
   const best = [...grid].sort((a, b) => a.mae - b.mae || a.lambda - b.lambda)[0]!;
-  const pred = oof(rows, best.lambda);
-  const res = rows.map((r, i) => r.y - pred[i]!);
-  const fold = rows.map((r) => fnv1a(r.key) % FOLDS);
+  const penBest = [0, 0.25, 2.0, best.lambda];
+  const pred = oofHuberPreds(Xv, yv, keysV, penBest);
+  const res = yv.map((yi, i) => yi - pred[i]!);
+  const fold = keysV.map((k) => fnv1a(k) % FOLDS);
 
   const flat = new Array<number>(rows.length).fill(0);
   for (let k = 0; k < FOLDS; k++) {
@@ -387,11 +524,8 @@ export function calibrateModel(rows: TrainRow[], medianPreAge: number): { model:
   let covered = 0;
   for (let k = 0; k < FOLDS; k++) {
     const others = res.filter((_, i) => fold[i] !== k);
-    const lo = quantile(others, 0.1);
-    const hi = quantile(others, 0.9);
-    res.forEach((e, i) => {
-      if (fold[i] === k && e >= lo && e <= hi) covered++;
-    });
+    const lo = quantile(others, 0.1), hi = quantile(others, 0.9);
+    res.forEach((e, i) => { if (fold[i] === k && e >= lo && e <= hi) covered++; });
   }
 
   const baseFit = fitPeerSurface(rows, best.lambda);
@@ -411,20 +545,155 @@ export function calibrateModel(rows: TrainRow[], medianPreAge: number): { model:
     q90,
   };
 
-  const draw = rng(20261114);
-  const bs0: number[] = [], bsT: number[] = [], bsV: number[] = [];
+  // Bootstrap 90% CIs on Stage-1 parameters (200 seeded replicates)
+  const drawBs = rng(20261114);
+  const bs0: number[] = [], bsT: number[] = [], bsV: number[] = [], bsS: number[] = [];
   for (let b = 0; b < 200; b++) {
-    const sample = rows.map(() => rows[Math.floor(draw() * rows.length)]!);
+    const sample = rows.map(() => rows[Math.floor(drawBs() * rows.length)]!);
     const m = fitPeerSurface(sample, best.lambda);
-    bs0.push(m.b0);
-    bsT.push(m.bT);
-    bsV.push(m.bV);
+    bs0.push(m.b0); bsT.push(m.bT); bsV.push(m.bV); bsS.push(m.bS);
   }
   const ci = (xs: number[]): [number, number] => [r4(quantile(xs, 0.05)), r4(quantile(xs, 0.95))];
 
+  // Valuation 5-fold Term-by-Term Ablation + Feature-Column Permutation Placebo (30 seeded trials/term)
+  const fullValMae = mean(yv.map((yi, i) => Math.abs(yi - pred[i]!)));
+  const valTermSpecs = [
+    { col: 1, label: 'TVL Scale log10(TVL)' },
+    { col: 3, label: 'Sector Fee-Velocity' },
+    { col: 2, label: 'Post-TGE Vintage Decay' },
+  ];
+  const ablations: AblationTerm[] = [];
+  for (const sp of valTermSpecs) {
+    const Xdrop = Xv.map((r) => r.map((val, j) => (j === sp.col ? 0 : val)));
+    const prDrop = oofHuberPreds(Xdrop, yv, keysV, penBest);
+    const dropMae = mean(yv.map((yi, i) => Math.abs(yi - prDrop[i]!)));
+
+    const drawP = rng(5100 + sp.col);
+    const T = 30;
+    let sumPlac = 0, wins = 0;
+    for (let t = 0; t < T; t++) {
+      const idx = Xv.map((_, i) => i);
+      for (let i = idx.length - 1; i > 0; i--) {
+        const j = Math.floor(drawP() * (i + 1));
+        [idx[i], idx[j]] = [idx[j]!, idx[i]!];
+      }
+      const Xperm = Xv.map((r, i) => r.map((val, j) => (j === sp.col ? Xv[idx[i]!]![sp.col]! : val)));
+      const prPerm = oofHuberPreds(Xperm, yv, keysV, penBest);
+      const pm = mean(yv.map((yi, i) => Math.abs(yi - prPerm[i]!)));
+      sumPlac += pm;
+      if (fullValMae < pm) wins++;
+    }
+    const placMae = sumPlac / T;
+    ablations.push({
+      suite: 'valuation',
+      term: sp.label,
+      metric_name: 'OOF MAE',
+      full_val: r4(fullValMae),
+      drop_val: r4(dropMae),
+      delta_drop: r4(dropMae - fullValMae),
+      placebo_val: r4(placMae),
+      delta_placebo: r4(placMae - fullValMae),
+      placebo_wins: `${wins}/${T}`,
+      pass: dropMae > fullValMae && placMae > fullValMae,
+    });
+  }
+
+  // Separate L2-Regularized Peer Tokenization / Launch Odds Model on all 758 protocols
+  const cats = [...new Set(allProtocols.map((p) => p.category ?? 'Uncategorised'))].sort(cmp);
+  const slugsO = allProtocols.map((p) => p.slug);
+  const yo = allProtocols.map((p) => (recordsToken(p) ? 1 : 0));
+  const Xo = allProtocols.map((p) => {
+    const age = ageDays(asOf, p.listed_at);
+    const row = new Array<number>(6 + cats.length).fill(0);
+    row[0] = 1;
+    row[1] = Math.log10(Math.max(1, p.tvl_usd)) - 8;
+    row[2] = age === null ? 2.1 : Math.log2(1 + age / 365);
+    row[3] = age === null ? 1 : 0;
+    row[4] = Math.min(4, Math.log2(Math.max(1, p.chains.length)));
+    const rawG = p.change_7d === null || !Number.isFinite(p.change_7d) ? 0 : p.change_7d;
+    row[5] = Math.max(-45, Math.min(90, rawG)) / 30;
+    row[6 + cats.indexOf(p.category ?? 'Uncategorised')] = 1;
+    return row;
+  });
+
+  const oddsLambda = 2.0;
+  const fullOdds = oofLogitMetrics(Xo, yo, slugsO, oddsLambda);
+  const allIdx = allProtocols.map((_, i) => i);
+  const wFull = fitLogitMatrix(Xo, yo, allIdx, oddsLambda);
+  const wCat: Record<string, number> = {};
+  cats.forEach((c, i) => (wCat[c] = r4(wFull[6 + i]!)));
+  const oddsModel: OddsFit = {
+    lambda: oddsLambda,
+    w0: r4(wFull[0]!),
+    wT: r4(wFull[1]!),
+    wAge: r4(wFull[2]!),
+    wUnl: r4(wFull[3]!),
+    wCh: r4(wFull[4]!),
+    wG: r4(wFull[5]!),
+    wCat,
+  };
+
+  const oddsBlocks = [
+    { label: 'Category Base-Rate (L2)', cols: Array.from({ length: cats.length }, (_, i) => 6 + i) },
+    { label: 'Protocol Age & Tenure', cols: [2, 3] },
+    { label: '7-Day TVL Momentum', cols: [5] },
+    { label: 'Multi-Chain Breadth', cols: [4] },
+    { label: 'Log10 TVL Scale', cols: [1] },
+  ];
+  for (let bi = 0; bi < oddsBlocks.length; bi++) {
+    const blk = oddsBlocks[bi]!;
+    const cset = new Set(blk.cols);
+    const Xdrop = Xo.map((r) => r.map((val, j) => (cset.has(j) ? 0 : val)));
+    const dr = oofLogitMetrics(Xdrop, yo, slugsO, oddsLambda);
+
+    const drawP = rng(7200 + bi);
+    const T = 12;
+    let sumBrier = 0, sumAuc = 0, wins = 0;
+    for (let t = 0; t < T; t++) {
+      const idx = Xo.map((_, i) => i);
+      for (let i = idx.length - 1; i > 0; i--) {
+        const j = Math.floor(drawP() * (i + 1));
+        [idx[i], idx[j]] = [idx[j]!, idx[i]!];
+      }
+      const Xperm = Xo.map((r, i) => r.map((val, j) => (cset.has(j) ? Xo[idx[i]!]![j]! : val)));
+      const pm = oofLogitMetrics(Xperm, yo, slugsO, oddsLambda);
+      sumBrier += pm.brier;
+      sumAuc += pm.auc;
+      if (fullOdds.brier < pm.brier) wins++;
+    }
+    const placBrier = sumBrier / T;
+    const placAuc = sumAuc / T;
+    ablations.push({
+      suite: 'odds',
+      term: blk.label,
+      metric_name: 'OOF Brier',
+      full_val: r4(fullOdds.brier),
+      drop_val: r4(dr.brier),
+      delta_drop: r4(dr.brier - fullOdds.brier),
+      placebo_val: r4(placBrier),
+      delta_placebo: r4(placBrier - fullOdds.brier),
+      placebo_wins: `${wins}/${T}`,
+      drop_auc: r4(dr.auc),
+      placebo_auc: r4(placAuc),
+      pass: dr.brier > fullOdds.brier && placBrier > fullOdds.brier && dr.auc < fullOdds.auc,
+    });
+  }
+
+  const meanY = mean(yo);
+  const nullBrier = yo.reduce((acc, yi) => acc + (yi - meanY) ** 2, 0) / yo.length;
+  const oddsVal: OddsValidation = {
+    n: allProtocols.length,
+    live_n: yo.filter((x) => x === 1).length,
+    pre_n: yo.filter((x) => x === 0).length,
+    lambda: oddsLambda,
+    auc: r4(fullOdds.auc),
+    brier: r4(fullOdds.brier),
+    null_brier: r4(nullBrier),
+    brier_skill_pct: r4(((nullBrier - fullOdds.brier) / nullBrier) * 100),
+  };
+
   const recent = rows.filter((r) => r.age !== null && r.age <= 730).map((r) => r.cap / r.tvl);
   const seasoned = rows.filter((r) => r.age !== null && r.age > 730).map((r) => r.cap / r.tvl);
-
   const fams = [...new Set(rows.map((r) => r.f.family))].sort(cmp);
   const sectors: SectorSummary[] = fams.map((f) => {
     const sub = rows.filter((r) => r.f.family === f);
@@ -432,7 +701,7 @@ export function calibrateModel(rows: TrainRow[], medianPreAge: number): { model:
       family: f,
       n: sub.length,
       median_ratio: r4(median(sub.map((r) => r.cap / r.tvl))),
-      fitted_mult: r4(Math.pow(10, model.fam[f] ?? 0)),
+      fitted_mult: r4(Math.pow(10, model.bS * velocityScore(f))),
     };
   });
 
@@ -442,9 +711,9 @@ export function calibrateModel(rows: TrainRow[], medianPreAge: number): { model:
     folds: FOLDS,
     lambda: best.lambda,
     lambda_grid: grid,
-    mae: r4(mean(res.map(Math.abs))),
+    mae: r4(fullValMae),
     medae: r4(median(res.map(Math.abs))),
-    rho: r4(spearman(pred, rows.map((r) => r.y))),
+    rho: r4(spearman(pred, yv)),
     within_x3: r4(res.filter((e) => Math.abs(e) <= Math.log10(3)).length / rows.length),
     flat_mae: r4(mean(rows.map((r, i) => Math.abs(r.y - flat[i]!)))),
     starter_mae: r4(mean(starterErrors)),
@@ -455,7 +724,10 @@ export function calibrateModel(rows: TrainRow[], medianPreAge: number): { model:
     q90,
     coverage80: r4(covered / rows.length),
     sectors,
-    ci: { b0: ci(bs0), bT: ci(bsT), bV: ci(bsV) },
+    ci: { b0: ci(bs0), bT: ci(bsT), bV: ci(bsV), bS: ci(bsS) },
+    odds: oddsVal,
+    ablations,
+    all_terms_beat_placebo: ablations.every((a) => a.pass),
     points: rows.map((r, i) => ({
       name: r.name,
       symbol: r.symbol,
@@ -466,5 +738,5 @@ export function calibrateModel(rows: TrainRow[], medianPreAge: number): { model:
     })),
   };
 
-  return { model, v };
+  return { model, oddsModel, v };
 }

@@ -1,16 +1,18 @@
-// Token Launch Radar (token-radar-01) — Node 22 standard library only, 100% deterministic.
+// Token Launch Radar v2 (token-radar-01) — Node 22 standard library only, 100% deterministic.
 //
 // Pipeline:
 //   1. Reads sealed DefiLlama snapshot (/input/snapshot.json or --input <file|dir>).
-//   2. Partitions all protocols into Live-Token (records CoinGecko id or symbol), Excluded Wrappers/Products
+//   2. Partitions all 758 protocols into Live-Token (records CoinGecko id or symbol), Excluded Wrappers/Products
 //      (bridges, LST/LRT, wrapped/staked assets, CEXs, versioned pools, DefiLlama parented sub-modules, and
 //      live-token name-family siblings), and Clean Pre-Token candidates (all 40 house watchlist slugs plus
 //      every qualifying early pre-token protocol below the $50M floor).
-//   3. Fits a two-stage Huber IRLS ridge valuation model on ticker-aggregated live-token peer families
+//   3. Fits (a) a two-stage Huber IRLS ridge valuation model on ticker-aggregated live-token peer families
 //      with 5-fold deterministic out-of-fold validation, 200-draw seeded bootstrap CIs, and 80% split-conformal
-//      uncertainty intervals [P10, P90], then derives protocol-specific farm plans with chain-routed gas costs.
-//   4. Writes /output/board.json, /output/data.js, /output/dashboard/*, /output/screenshots/*, and
-//      /output/dossier.json via vendor/makefun-board.ts.
+//      intervals [P10, P90]; (b) a separate L2-regularized logistic regression on all 758 protocols predicting
+//      peer tokenization odds P(launch) (5-fold OOF ROC-AUC & Brier) and Expected Value = Implied_FDV * P(launch);
+//      and (c) term-by-term 5-fold leave-one-out ablation + seeded permutation placebo tests across all 8 terms.
+//   4. Derives protocol-specific farm plans with L2/low-fee chain routing and writes /output/board.json,
+//      /output/data.js, /output/dashboard/*, /output/screenshots/*, and /output/dossier.json.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { buildFarmPlan, type FarmMeta } from './lib/farm.ts';
 import {
   ageDays,
-  calibrateModel,
+  calibrateAll,
   cmp,
   familyOf,
   impliedLaunchValue,
@@ -26,6 +28,7 @@ import {
   trainingSet,
   type Fit,
   type LaunchValuation,
+  type OddsFit,
   type Validation,
 } from './lib/model.ts';
 import { classify, type Check, type Snapshot, type SnapshotProtocol } from './lib/universe.ts';
@@ -94,6 +97,8 @@ export interface BoardRow {
   implied_value_usd: number;
   low_value_usd: number;
   high_value_usd: number;
+  launch_prob: number;
+  expected_value_usd: number;
   valuation: LaunchValuation;
   farm_meta: FarmMeta;
   farm_steps: string[];
@@ -171,11 +176,20 @@ const preAges = classified
   .filter((d): d is number => d !== null);
 
 const peers = trainingSet(snapshot.protocols, snapshot.as_of, median(liveAges));
-const { model, v }: { model: Fit; v: Validation } = calibrateModel(peers, median(preAges));
+const { model, oddsModel, v }: { model: Fit; oddsModel: OddsFit; v: Validation } = calibrateAll(
+  peers,
+  snapshot.protocols,
+  snapshot.as_of,
+  median(preAges),
+);
+
+if (!v.all_terms_beat_placebo) {
+  throw new Error('ablation/placebo invariant violated: every kept term must beat 5-fold placebo');
+}
 
 const preCandidates = classified.filter((c) => c.status === 'pre').map((c) => {
   const age = ageDays(snapshot.as_of, c.p.listed_at);
-  const val = impliedLaunchValue(c.p, age, model);
+  const val = impliedLaunchValue(c.p, age, model, oddsModel);
   return { c, age, val };
 });
 
@@ -199,6 +213,8 @@ const board: BoardRow[] = preCandidates.map((item, idx) => {
     implied_value_usd: item.val.implied_usd,
     low_value_usd: item.val.low_usd,
     high_value_usd: item.val.high_usd,
+    launch_prob: item.val.launch_prob,
+    expected_value_usd: item.val.expected_value_usd,
     valuation: item.val,
     farm_meta: plan.meta,
     farm_steps: plan.steps,
@@ -250,7 +266,7 @@ const radarPayload = {
   as_of: snapshot.as_of,
   source: snapshot.source,
   floor_usd: snapshot.floor_usd,
-  model_version: 'huber-peer-lindy-v2',
+  model_version: 'huber-odds-ablation-v3',
   counts: {
     universe: snapshot.protocols.length,
     watchlist: snapshot.watchlist.length,
@@ -262,6 +278,7 @@ const radarPayload = {
   },
   exclusion_breakdown: exclusionBreakdown,
   model,
+  odds_model: oddsModel,
   validation: v,
   rows: board,
   live: liveTable,
@@ -283,6 +300,6 @@ writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, { text_max_byte
 
 process.stdout.write(
   `token-radar: ${snapshot.protocols.length} protocols -> ${board.length} ranked pre-token (${snapshot.watchlist.length} watchlist + ${radarPayload.counts.early_pre} early), ` +
-  `${radarPayload.counts.live_tokens} live (${peers.length} calibrated families, 5-fold MAE=${v.mae}), ${excludedProducts.length} wrappers/products excluded.\n` +
+  `5-fold Val MAE=${v.mae} (starter=${v.starter_mae}), Odds AUC=${v.odds.auc} Brier=${v.odds.brier}, ${v.ablations.length}/${v.ablations.length} terms beat placebo.\n` +
   `token-radar: wrote ${outDir} (dashboard=${dashFiles.length} files, screenshots=${shotFiles.length} images)\n`,
 );
