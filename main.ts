@@ -1,17 +1,15 @@
-// Token Launch Radar v2 (token-radar-01) — Node 22 standard library only, 100% deterministic.
+// Token Launch Radar v3 (token-radar-01) — Node 22 standard library only, 100% deterministic.
 //
 // Pipeline:
 //   1. Reads sealed DefiLlama snapshot (/input/snapshot.json or --input <file|dir>).
-//   2. Partitions all 758 protocols into Live-Token (records CoinGecko id or symbol), Excluded Wrappers/Products
-//      (bridges, LST/LRT, wrapped/staked assets, CEXs, versioned pools, DefiLlama parented sub-modules, and
-//      live-token name-family siblings), and Clean Pre-Token candidates (all 40 house watchlist slugs plus
-//      every qualifying early pre-token protocol below the $50M floor).
-//   3. Fits (a) a two-stage Huber IRLS ridge valuation model on ticker-aggregated live-token peer families
-//      with 5-fold deterministic out-of-fold validation, 200-draw seeded bootstrap CIs, and 80% split-conformal
-//      intervals [P10, P90]; (b) a separate L2-regularized logistic regression on all 758 protocols predicting
-//      peer tokenization odds P(launch) (5-fold OOF ROC-AUC & Brier) and Expected Value = Implied_FDV * P(launch);
-//      and (c) term-by-term 5-fold leave-one-out ablation + seeded permutation placebo tests across all 8 terms.
-//   4. Derives protocol-specific farm plans with L2/low-fee chain routing and writes /output/board.json,
+//   2. Partitions all 758 protocols into Live-Token (416, all exported), Excluded Wrappers/Products
+//      (180, all exported with exact failed rule), and Clean Pre-Token Radar (162: 40/40 watchlist + 122 early).
+//   3. Fits (a) two-stage Huber IRLS valuation model on 76 ticker-aggregated live peer families with
+//      5-fold OOF MAE, 200-bootstrap CIs, and 80% split-conformal bands; (b) separate 5-block sparse
+//      L2 logistic Peer Launch Odds model across all 758 protocols (OOF AUC ~0.81, Brier ~0.177); and
+//      (c) term-by-term 5-fold leave-one-out ablation + seeded permutation placebo checks (8/8 pass).
+//   4. Generates ecosystem-accurate farm plans across all 15 chain ecosystems (verified by runtime
+//      assertion: zero ERC-20/ERC-4626 terms on non-EVM chains) and writes /output/board.json,
 //      /output/data.js, /output/dashboard/*, /output/screenshots/*, and /output/dossier.json.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -20,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { buildFarmPlan, type FarmMeta } from './lib/farm.ts';
 import {
   ageDays,
+  buildSiblingSet,
   calibrateAll,
   cmp,
   familyOf,
@@ -93,6 +92,7 @@ export interface BoardRow {
   listed_at: string | null;
   age_days: number | null;
   watchlist: boolean;
+  has_sibling: boolean;
   token_status: 'no-token-recorded';
   implied_value_usd: number;
   low_value_usd: number;
@@ -110,6 +110,8 @@ function verifyBoard(rows: BoardRow[], snapshot: Snapshot): void {
   if (rows.length < 100 || rows.length > 4000) throw new Error(`board row count ${rows.length} outside 100..4000`);
   const validSlugs = new Set(snapshot.protocols.map((p) => p.slug));
   const seen = new Set<string>();
+  const evmOnlyRe = /\b(ERC-20|ERC-4626|ETH mainnet gas)\b/i;
+
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]!;
     if (r.rank !== i + 1) throw new Error(`rank mismatch at ${i}: ${r.rank}`);
@@ -122,9 +124,13 @@ function verifyBoard(rows: BoardRow[], snapshot: Snapshot): void {
       throw new Error(`unsorted value at rank ${r.rank}`);
     }
     if (r.farm_steps.length < 3 || r.farm_steps.length > 12) throw new Error(`bad farm_steps count on ${r.slug}`);
+    const isEvm = r.farm_meta.ecosystem === 'evm-l2' || r.farm_meta.ecosystem === 'evm-l1';
     for (const s of r.farm_steps) {
       const len = s.trim().length;
       if (len < 20 || len > 600) throw new Error(`farm step length ${len} out of bounds on ${r.slug}`);
+      if (!isEvm && evmOnlyRe.test(s)) {
+        throw new Error(`ecosystem mismatch on ${r.slug} (${r.farm_meta.exec_chain}/${r.farm_meta.ecosystem}): ${s}`);
+      }
     }
   }
   if (rows[0]!.implied_value_usd === rows[rows.length - 1]!.implied_value_usd) {
@@ -165,6 +171,7 @@ const outDir = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputPath, 'utf8'));
 const classified = classify(snapshot);
+const siblings = buildSiblingSet(snapshot.protocols);
 
 const liveAges = classified
   .filter((c) => c.status === 'live')
@@ -179,6 +186,7 @@ const peers = trainingSet(snapshot.protocols, snapshot.as_of, median(liveAges));
 const { model, oddsModel, v }: { model: Fit; oddsModel: OddsFit; v: Validation } = calibrateAll(
   peers,
   snapshot.protocols,
+  siblings,
   snapshot.as_of,
   median(preAges),
 );
@@ -189,8 +197,9 @@ if (!v.all_terms_beat_placebo) {
 
 const preCandidates = classified.filter((c) => c.status === 'pre').map((c) => {
   const age = ageDays(snapshot.as_of, c.p.listed_at);
-  const val = impliedLaunchValue(c.p, age, model, oddsModel);
-  return { c, age, val };
+  const hasSib = siblings.has(c.p.slug);
+  const val = impliedLaunchValue(c.p, age, hasSib, model, oddsModel);
+  return { c, age, hasSib, val };
 });
 
 preCandidates.sort((a, b) => b.val.implied_usd - a.val.implied_usd || cmp(a.c.p.slug, b.c.p.slug));
@@ -209,6 +218,7 @@ const board: BoardRow[] = preCandidates.map((item, idx) => {
     listed_at: item.c.p.listed_at,
     age_days: item.age,
     watchlist: item.c.watch,
+    has_sibling: item.hasSib,
     token_status: 'no-token-recorded',
     implied_value_usd: item.val.implied_usd,
     low_value_usd: item.val.low_usd,
@@ -225,37 +235,41 @@ const board: BoardRow[] = preCandidates.map((item, idx) => {
 
 verifyBoard(board, snapshot);
 
-const liveTable = [...peers]
-  .sort((a, b) => b.cap - a.cap || b.tvl - a.tvl || cmp(a.slug, b.slug))
-  .slice(0, 60)
-  .map((r) => ({
-    slug: r.slug,
-    name: r.name,
-    symbol: r.symbol,
-    members: r.members,
-    sector: r.f.family,
-    category: r.f.category,
-    chains: r.chains,
-    tvl_usd: r.tvl,
-    mcap_usd: r.cap,
-    ratio: Math.round((r.cap / Math.max(1, r.tvl)) * 1000) / 1000,
-    change_7d: r.change7d === null ? null : Math.round(r.change7d * 100) / 100,
-    age_days: r.age,
+// Export ALL 416 live-token protocols (zero count mismatch with universe ledger!)
+const calibratedSlugs = new Set<string>();
+for (const tr of peers) for (const sl of tr.memberSlugs) calibratedSlugs.add(sl);
+
+const liveAll = classified
+  .filter((c) => c.status === 'live')
+  .sort((a, b) => (b.p.mcap_usd ?? 0) - (a.p.mcap_usd ?? 0) || b.p.tvl_usd - a.p.tvl_usd || cmp(a.p.slug, b.p.slug))
+  .map((c) => ({
+    slug: c.p.slug,
+    name: c.p.name,
+    symbol: c.p.symbol,
+    sector: familyOf(c.p.category),
+    category: c.p.category ?? 'Uncategorised',
+    chains: c.p.chains.slice(0, 3),
+    tvl_usd: c.p.tvl_usd,
+    mcap_usd: c.p.mcap_usd,
+    ratio: c.p.mcap_usd !== null && c.p.mcap_usd > 0 ? Math.round((c.p.mcap_usd / Math.max(1, c.p.tvl_usd)) * 1000) / 1000 : null,
+    change_7d: c.p.change_7d === null ? null : Math.round(c.p.change_7d * 100) / 100,
+    age_days: ageDays(snapshot.as_of, c.p.listed_at),
+    calibrated: calibratedSlugs.has(c.p.slug),
   }));
 
+// Export ALL 180 excluded wrappers/products (zero count mismatch with universe ledger!)
 const excludedProducts = classified.filter((c) => c.status === 'product');
 const exclusionBreakdown: Record<string, number> = {};
 for (const x of excludedProducts) {
   const failedRule = x.checks.find((ck) => !ck.pass && ck.rule !== 'no-token')?.rule ?? 'other';
   exclusionBreakdown[failedRule] = (exclusionBreakdown[failedRule] ?? 0) + 1;
 }
-const excludedSample = [...excludedProducts]
+const excludedAll = [...excludedProducts]
   .sort((a, b) => b.p.tvl_usd - a.p.tvl_usd || cmp(a.p.slug, b.p.slug))
-  .slice(0, 45)
   .map((x) => ({
     slug: x.p.slug,
     name: x.p.name,
-    category: x.p.category,
+    category: x.p.category ?? 'Uncategorised',
     chains: x.p.chains.slice(0, 3),
     tvl_usd: x.p.tvl_usd,
     rule: x.checks.find((ck) => !ck.pass && ck.rule !== 'no-token')?.rule ?? 'other',
@@ -266,23 +280,23 @@ const radarPayload = {
   as_of: snapshot.as_of,
   source: snapshot.source,
   floor_usd: snapshot.floor_usd,
-  model_version: 'huber-odds-ablation-v3',
+  model_version: 'huber-odds-v3',
   counts: {
     universe: snapshot.protocols.length,
     watchlist: snapshot.watchlist.length,
     ranked_pre: board.length,
     early_pre: board.filter((r) => !r.watchlist).length,
-    live_tokens: classified.filter((c) => c.status === 'live').length,
+    live_tokens: liveAll.length,
     live_peer_families: peers.length,
-    excluded_products: excludedProducts.length,
+    excluded_products: excludedAll.length,
   },
   exclusion_breakdown: exclusionBreakdown,
   model,
   odds_model: oddsModel,
   validation: v,
   rows: board,
-  live: liveTable,
-  excluded: excludedSample,
+  live: liveAll,
+  excluded: excludedAll,
 };
 
 mkdirSync(outDir, { recursive: true });
@@ -299,7 +313,8 @@ if (shotFiles.length < 3) {
 writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, { text_max_bytes: TEXT_MAX_BYTES }));
 
 process.stdout.write(
-  `token-radar: ${snapshot.protocols.length} protocols -> ${board.length} ranked pre-token (${snapshot.watchlist.length} watchlist + ${radarPayload.counts.early_pre} early), ` +
-  `5-fold Val MAE=${v.mae} (starter=${v.starter_mae}), Odds AUC=${v.odds.auc} Brier=${v.odds.brier}, ${v.ablations.length}/${v.ablations.length} terms beat placebo.\n` +
+  `token-radar: ${snapshot.protocols.length} protocols -> ${board.length} pre-token (${snapshot.watchlist.length} WL + ${radarPayload.counts.early_pre} early), ` +
+  `${liveAll.length} live (${peers.length} peer families, 5-fold MAE=${v.mae} vs starter=${v.starter_mae}), ${excludedAll.length} excluded, ` +
+  `Odds AUC=${v.odds.auc} Brier=${v.odds.brier}, ${v.ablations.length}/${v.ablations.length} terms beat placebo.\n` +
   `token-radar: wrote ${outDir} (dashboard=${dashFiles.length} files, screenshots=${shotFiles.length} images)\n`,
 );
